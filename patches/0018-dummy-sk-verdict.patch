@@ -1,0 +1,99 @@
+diff --git a/pkg/internal/ebpf/tpinjector/dummy_verdict.go b/pkg/internal/ebpf/tpinjector/dummy_verdict.go
+new file mode 100644
+index 00000000..8a58431a
+--- /dev/null
++++ b/pkg/internal/ebpf/tpinjector/dummy_verdict.go
+@@ -0,0 +1,52 @@
++package tpinjector
++
++import (
++	"os"
++
++	"github.com/cilium/ebpf"
++	"github.com/cilium/ebpf/asm"
++)
++
++// 0018: sockmap receive-path regression workaround (grafana/beyla#3025,
++// sibling of #2941).
++//
++// Kernels carrying commit 929e30f93125 (6.6.128+, 6.12.75+, 6.18.14+, 6.19+)
++// mishandle the receive path of sockets enrolled in a sockhash WITHOUT an
++// ingress verdict program: read-readiness can be lost (the epoll wakeup is
++// never delivered) even though data sits in the receive queue. The FIONREAD
++// fixup repairs ioctl-based readers (nginx, Java NIO, .NET) only; epoll-based
++// runtimes (Node.js/libuv, Go netpoller, Python asyncio) never call FIONREAD
++// and stay exposed.
++//
++// Attaching a no-op SK_SKB verdict program to sock_dir flips every enrolled
++// socket onto the verdict-present receive branch — the path that kernel fix
++// 04af4efde58a targets and the one that works on regression kernels.
++// Deliberately gated on kernelBreaksFIONREAD() (an empirical runtime probe):
++// pre-regression kernels had bugs on the verdict path itself — the very ones
++// 929e30f93125 was fixing — so the dummy program must NOT attach there.
++//
++// The program is built at runtime from two BPF instructions (r0 = SK_PASS;
++// exit), so no C source or bpf2go regeneration is required.
++
++// kill switch: set to "disabled" to skip the workaround even on broken kernels
++const dummyVerdictEnvVar = "OTEL_EBPF_BPF_DUMMY_SK_VERDICT"
++
++func dummyVerdictDisabled() bool {
++	switch os.Getenv(dummyVerdictEnvVar) {
++	case "disabled", "false", "0":
++		return true
++	}
++	return false
++}
++
++func loadDummySkVerdict() (*ebpf.Program, error) {
++	return ebpf.NewProgram(&ebpf.ProgramSpec{
++		Name: "obi_dummy_sk_verdict",
++		Type: ebpf.SkSKB,
++		Instructions: asm.Instructions{
++			asm.Mov.Imm(asm.R0, 1), // SK_PASS
++			asm.Return(),
++		},
++		License: "Dual MIT/GPL",
++	})
++}
+diff --git a/pkg/internal/ebpf/tpinjector/tpinjector.go b/pkg/internal/ebpf/tpinjector/tpinjector.go
+index 2ac375f7..c806c6ee 100644
+--- a/pkg/internal/ebpf/tpinjector/tpinjector.go
++++ b/pkg/internal/ebpf/tpinjector/tpinjector.go
+@@ -174,13 +174,35 @@ func (p *Tracer) SocketFilters() []*ebpf.Program {
+ }
+ 
+ func (p *Tracer) SockMsgs() []ebpfcommon.SockMsg {
+-	return []ebpfcommon.SockMsg{
++	msgs := []ebpfcommon.SockMsg{
+ 		{
+ 			Program:  p.bpfObjects.ObiPacketExtender,
+ 			MapFD:    p.bpfObjects.SockDir.FD(),
+ 			AttachAs: ebpf.AttachSkMsgVerdict,
+ 		},
+ 	}
++
++	// 0018: see dummy_verdict.go. Riding the SockMsg plumbing inherits both the
++	// attach ordering guarantee (sockmsgs attach before sockops starts enrolling
++	// sockets) and detach-on-close (SockMsg.Close → RawDetachProgram).
++	if p.kernelBreaksFIONREAD() && !dummyVerdictDisabled() {
++		if prog, err := loadDummySkVerdict(); err != nil {
++			p.log.Warn("could not load dummy sk_skb verdict; epoll-based readers "+
++				"(Node.js, Go, Python) may stall on this kernel — see grafana/beyla#3025",
++				"error", err)
++		} else {
++			p.log.Info("attaching dummy sk_skb verdict to sock_dir " +
++				"(sockmap receive-path regression workaround, grafana/beyla#3025)")
++			p.closers = append(p.closers, prog)
++			msgs = append(msgs, ebpfcommon.SockMsg{
++				Program:  prog,
++				MapFD:    p.bpfObjects.SockDir.FD(),
++				AttachAs: ebpf.AttachSkSKBVerdict,
++			})
++		}
++	}
++
++	return msgs
+ }
+ 
+ func (p *Tracer) SockOps() []ebpfcommon.SockOps {
