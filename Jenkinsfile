@@ -86,11 +86,10 @@ spec:
   environment {
     sc_regions = "mumbai"
     app        = "beyla-custom"
-    // tphdr-3.28-dummy-verdict adds patch 0018 (dummy sk_skb verdict for the
-    // sockmap receive-path kernel regression, grafana/beyla#3025) on top of
-    // the 3.28-1 stack — tagged separately so staging can run it while prod
-    // stays on beya-3.28-1-patch.
-    imagetags  = "${env.BRANCH_NAME == 'tphdr-3.28-dummy-verdict' ? 'beya-3.28-2-dummyverdict' : 'beya-3.28-1-patch'}"
+    // tphdr-3.28-dummy-verdict = 3.28-1 stack + patch 0018 (dummy sk_skb verdict
+    // for the sockmap receive-path kernel regression, grafana/beyla#3025 /
+    // OBI PR #2975). Built as beyla-3.28-2-patch.
+    imagetags  = "beyla-3.28-2-patch"
     buildarg_DEPLOYMENT_ID = "beyla-custom-$GIT_COMMIT"
     buildarg_BUILDARCH     = "amd64"
   }
