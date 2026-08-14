@@ -88,8 +88,9 @@ spec:
     app        = "beyla-custom"
     // tphdr-3.28-dummy-verdict = 3.28-1 stack + patch 0018 (dummy sk_skb verdict
     // for the sockmap receive-path kernel regression, grafana/beyla#3025 /
-    // OBI PR #2975). Built as beyla-3.28-2-patch.
-    imagetags  = "beyla-3.28-2-patch"
+    // OBI PR #2975) + patch 0019 (OTEL_EBPF_BPF_DISABLE_HTTP2 protocol gate:
+    // stops HTTP/2 frame parsing and HPACK injection in eBPF, defaults off).
+    imagetags  = "beya-3.28-3-patch"
     buildarg_DEPLOYMENT_ID = "beyla-custom-$GIT_COMMIT"
     buildarg_BUILDARCH     = "amd64"
   }

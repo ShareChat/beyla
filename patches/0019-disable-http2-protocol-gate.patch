@@ -1,0 +1,145 @@
+diff --git a/bpf/common/tracing.h b/bpf/common/tracing.h
+index 74d5e045..19355ea0 100644
+--- a/bpf/common/tracing.h
++++ b/bpf/common/tracing.h
+@@ -17,6 +17,16 @@
+ 
+ volatile const u32 disable_black_box_cp;
+ 
++// 0019: master gate for HTTP/2 + gRPC handling. When set, the generic tracer
++// clears protocols.http2 so protocol_handler.c never records the connection in
++// ongoing_http2_connections and never tail-calls the HTTP/2 frame parser, and
++// the sk_msg injector skips both HTTP/2 paths (detect_h2 and
++// wrap_http2_traceparent). HTTP/1, TCP and the database/MQ parsers are
++// untouched. Unlike the export-side `instrumentations` lists this stops the
++// eBPF work itself, which is the only way to keep a process instrumented for
++// HTTP while leaving its h2 payloads unread and unmodified.
++volatile const u32 disable_http2;
++
+ // beya-1-patch / 0002: strict per-request parent resolution for the Go tracer.
+ // Trace context (own goroutine entry OR ancestor entry) may only be adopted
+ // while that goroutine currently has a LIVE in-flight server invocation
+diff --git a/bpf/generictracer/k_tracer_defs.h b/bpf/generictracer/k_tracer_defs.h
+index 159bdaf6..9a3e6d29 100644
+--- a/bpf/generictracer/k_tracer_defs.h
++++ b/bpf/generictracer/k_tracer_defs.h
+@@ -10,6 +10,7 @@
+ #include <common/http_types.h>
+ #include <common/lw_thread.h>
+ #include <common/protocol_http_helpers.h>
++#include <common/tracing.h>
+ 
+ #include <generictracer/k_tracer_tailcall.h>
+ #include <generictracer/protocol_common.h>
+@@ -85,9 +86,18 @@ static __always_inline void handle_buf_with_connection_ext(void *ctx,
+                                                            u64 orig_buf,
+                                                            u32 full_bytes_len,
+                                                            u8 u_buf_is_user) {
++    // 0019: honour the HTTP/2 master gate. protocol_handler.c already has the
++    // two guards this feeds (before ongoing_http2_connections is written and
++    // before the k_tail_protocol_http2 tail call); both bail with return 0 so
++    // h2 traffic is dropped rather than handed to the TCP parsers.
++    protocol_selector_t protocols = k_protocol_selector_all;
++    if (disable_http2) {
++        protocols.http2 = 0;
++    }
++
+     call_protocol_args_t *args = make_protocol_args(pid_conn,
+                                                     k_lw_thread_none,
+-                                                    k_protocol_selector_all,
++                                                    protocols,
+                                                     u_buf,
+                                                     bytes_len,
+                                                     ssl,
+diff --git a/bpf/tpinjector/tpinjector.c b/bpf/tpinjector/tpinjector.c
+index 6e87d877..d6197405 100644
+--- a/bpf/tpinjector/tpinjector.c
++++ b/bpf/tpinjector/tpinjector.c
+@@ -962,6 +962,13 @@ int obi_packet_extender(struct sk_msg_md *msg) {
+     fill_msg_buffers(msg, &t_ctx->p_conn, &e_key);
+ 
+     if (is_h2_socket(msg)) {
++        // 0019: never rewrite HPACK when HTTP/2 handling is disabled. Injection
++        // splices bytes into the HEADERS frame via bpf_msg_push_data; leaving it
++        // active while the h2 parser is off gives payload mutation with no
++        // telemetry to show for it.
++        if (disable_http2) {
++            return SK_PASS;
++        }
+         bpf_tail_call_static(msg, &extender_jump_table, k_tail_detect_h2);
+         return SK_PASS;
+     }
+@@ -982,7 +989,11 @@ int obi_packet_extender(struct sk_msg_md *msg) {
+         return SK_PASS;
+     }
+ 
+-    wrap_http2_traceparent(msg, &t_ctx->p_conn);
++    // 0019: same gate on the undetected-protocol fall-through, which treats the
++    // buffer as h2 and injects.
++    if (!disable_http2) {
++        wrap_http2_traceparent(msg, &t_ctx->p_conn);
++    }
+     return SK_PASS;
+ }
+ 
+diff --git a/pkg/config/ebpf_tracer.go b/pkg/config/ebpf_tracer.go
+index a047ec8c..b4d8195e 100644
+--- a/pkg/config/ebpf_tracer.go
++++ b/pkg/config/ebpf_tracer.go
+@@ -105,6 +105,16 @@ type EBPFTracer struct {
+ 	// traceparent (exclude_otel_instrumented_services=true).
+ 	DisableH2TpAdopt bool `yaml:"disable_h2_tp_adopt" env:"OTEL_EBPF_BPF_DISABLE_H2_TP_ADOPT" validate:"boolean"`
+ 
++	// Disables HTTP/2 and gRPC handling in eBPF entirely: the generic tracer
++	// stops detecting h2 connections and stops parsing frames, and the sk_msg
++	// injector stops rewriting HPACK headers. HTTP/1, TCP and the database/MQ
++	// parsers are unaffected, so a process that speaks both keeps its HTTP
++	// telemetry. Use when h2 payload rewriting is unsafe on a path (proxies
++	// that re-encode HPACK) or to drop the eBPF cost of gRPC-heavy nodes.
++	// Note this is a protocol-level gate, not per-connection: it applies to
++	// every process the agent instruments on the node.
++	DisableHTTP2 bool `yaml:"disable_http2" env:"OTEL_EBPF_BPF_DISABLE_HTTP2" validate:"boolean"`
++
+ 	// Client-side adoption reuse-breaker: 0 disables. When more than this many
+ 	// client spans have adopted the same parent span context, the Go tracer
+ 	// mints a fresh trace instead of adopting (bounds live-anchor welds where
+diff --git a/pkg/internal/ebpf/generictracer/generictracer.go b/pkg/internal/ebpf/generictracer/generictracer.go
+index ac6fe244..bdb39dfe 100644
+--- a/pkg/internal/ebpf/generictracer/generictracer.go
++++ b/pkg/internal/ebpf/generictracer/generictracer.go
+@@ -223,6 +223,12 @@ func (p *Tracer) constants() map[string]any {
+ 		m["disable_black_box_cp"] = uint32(0)
+ 	}
+ 
++	if p.cfg.EBPF.DisableHTTP2 {
++		m["disable_http2"] = uint32(1)
++	} else {
++		m["disable_http2"] = uint32(0)
++	}
++
+ 	m["http_max_captured_bytes"] = p.cfg.EBPF.BufferSizes.HTTP
+ 	m["tcp_max_captured_bytes"] = p.cfg.EBPF.BufferSizes.TCP
+ 	m["mysql_max_captured_bytes"] = p.cfg.EBPF.BufferSizes.MySQL
+diff --git a/pkg/internal/ebpf/tpinjector/tpinjector.go b/pkg/internal/ebpf/tpinjector/tpinjector.go
+index d6221f76..609e8494 100644
+--- a/pkg/internal/ebpf/tpinjector/tpinjector.go
++++ b/pkg/internal/ebpf/tpinjector/tpinjector.go
+@@ -122,12 +122,18 @@ func (p *Tracer) constants() map[string]any {
+ 		disableH2TpAdopt = 1
+ 	}
+ 
++	disableHTTP2 := uint32(0)
++	if p.cfg.EBPF.DisableHTTP2 {
++		disableHTTP2 = 1
++	}
++
+ 	return map[string]any{
+ 		"filter_pids":            filterPids,
+ 		"max_transaction_time":   uint64(p.cfg.EBPF.MaxTransactionTime.Nanoseconds()),
+ 		"inject_flags":           flags,
+ 		"g_bpf_debug":            p.cfg.EBPF.BpfDebug,
+ 		"disable_h2_tp_adopt":    disableH2TpAdopt,
++		"disable_http2":          disableHTTP2,
+ 		"client_reuse_threshold": p.cfg.EBPF.ClientReuseThreshold,
+ 	}
+ }
