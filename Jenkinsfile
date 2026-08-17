@@ -89,7 +89,10 @@ spec:
     // tphdr-3.28-dummy-verdict = 3.28-1 stack + patch 0018 (dummy sk_skb verdict
     // for the sockmap receive-path kernel regression, grafana/beyla#3025 /
     // OBI PR #2975) + patch 0019 (OTEL_EBPF_BPF_DISABLE_HTTP2 protocol gate:
-    // stops HTTP/2 frame parsing and HPACK injection in eBPF, defaults off).
+    // stops HTTP/2 frame parsing and HPACK injection in eBPF, defaults off)
+    // + patch 0020 (moves that gate above bpf_msg_pull_data; 0019 alone still
+    // linearised every h2 message and did not stop the RST_STREAM regression).
+    // NOTE: tag intentionally reused across the 0019-only and 0019+0020 builds.
     imagetags  = "beya-3.28-3-patch"
     buildarg_DEPLOYMENT_ID = "beyla-custom-$GIT_COMMIT"
     buildarg_BUILDARCH     = "amd64"

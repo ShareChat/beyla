@@ -1,0 +1,36 @@
+diff --git a/bpf/tpinjector/tpinjector.c b/bpf/tpinjector/tpinjector.c
+index d6197405..d7dd61a7 100644
+--- a/bpf/tpinjector/tpinjector.c
++++ b/bpf/tpinjector/tpinjector.c
+@@ -922,6 +922,18 @@ int obi_packet_extender(struct sk_msg_md *msg) {
+         return SK_PASS;
+     }
+ 
++    // 0020: bail out of the sk_msg path entirely for known-H2 sockets before
++    // ANY buffer work. 0019's gate sat below bpf_msg_pull_data(msg, 0,
++    // msg->size, 0), so every h2 message was still linearised across its full
++    // scatter-gather length even with HTTP/2 disabled; on large gRPC inference
++    // payloads that pull is itself enough to leave the peer's Envoy reporting
++    // upstream_cx_protocol_error and answering RST_STREAM. is_h2_socket() only
++    // reads sk_storage (tpinjector.c is_h2_socket), so it is safe to evaluate
++    // here with no packet access and before tailcall_ctx_mem().
++    if (disable_http2 && is_h2_socket(msg)) {
++        return SK_PASS;
++    }
++
+     tailcall_ctx *t_ctx = tailcall_ctx_mem();
+ 
+     if (!t_ctx) {
+@@ -949,6 +961,12 @@ int obi_packet_extender(struct sk_msg_md *msg) {
+     }
+ 
+     if (is_go_grpc_client_conn(&t_ctx->p_conn)) {
++        // 0020: a Go gRPC client connection is HTTP/2 by definition, but it may
++        // not carry the sk_h2_conn_flag yet (the flag is set once frames are
++        // seen), so the early gate above can miss it. Skip the pull here too.
++        if (disable_http2) {
++            return SK_PASS;
++        }
+         bpf_msg_pull_data(msg, 0, msg->size, 0);
+         fill_msg_buffers(msg, &t_ctx->p_conn, &e_key);
+         return SK_PASS;

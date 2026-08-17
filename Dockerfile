@@ -119,6 +119,7 @@ RUN if [ -z "${DEV_OBI}" ]; then \
     ( cd .obi-src && git apply --3way --whitespace=nowarn --verbose ../patches/0011-age-reuse-readpaths.patch ) && \
     ( cd .obi-src && git apply --3way --whitespace=nowarn --verbose ../patches/0018-dummy-sk-verdict.patch ) && \
     ( cd .obi-src && git apply --3way --whitespace=nowarn --verbose ../patches/0019-disable-http2-protocol-gate.patch ) && \
+    ( cd .obi-src && git apply --3way --whitespace=nowarn --verbose ../patches/0020-h2-gate-before-pull-data.patch ) && \
     echo "### Asserting beya-1-patch content applied to eBPF C before generate" && \
     grep -q "k_tail_parse_traceparent_http_append" .obi-src/bpf/generictracer/k_tracer_tailcall.h || (echo "FATAL: 0001 chunked scanner enum missing" && exit 1) && \
     grep -q "bpf_max_request_tp_parse_size_kb" .obi-src/bpf/generictracer/protocol_http.h || (echo "FATAL: 0001 scan window missing from protocol_http.h" && exit 1) && \
@@ -162,7 +163,9 @@ RUN if [ -z "${DEV_OBI}" ]; then \
     grep -q "loadDummySkVerdict" .obi-src/pkg/internal/ebpf/tpinjector/tpinjector.go || (echo "FATAL: 0018 SockMsgs wiring missing" && exit 1) && \
     grep -q "volatile const u32 disable_http2" .obi-src/bpf/common/tracing.h || (echo "FATAL: 0019 disable_http2 flag missing from tracing.h" && exit 1) && \
     grep -q "protocols.http2 = 0" .obi-src/bpf/generictracer/k_tracer_defs.h || (echo "FATAL: 0019 generic tracer gate missing" && exit 1) && \
-    grep -c "disable_http2" .obi-src/bpf/tpinjector/tpinjector.c | grep -q "^2$" || (echo "FATAL: 0019 injector h2 gates != 2" && exit 1) && \
+    grep -c "disable_http2" .obi-src/bpf/tpinjector/tpinjector.c | grep -q "^4$" || (echo "FATAL: 0019+0020 injector h2 gates != 4" && exit 1) && \
+    grep -q "0020: bail out of the sk_msg path entirely" .obi-src/bpf/tpinjector/tpinjector.c || (echo "FATAL: 0020 early gate missing" && exit 1) && \
+    grep -q "0020: a Go gRPC client connection is HTTP/2 by definition" .obi-src/bpf/tpinjector/tpinjector.c || (echo "FATAL: 0020 go-grpc gate missing" && exit 1) && \
     grep -q "DisableHTTP2" .obi-src/pkg/config/ebpf_tracer.go || (echo "FATAL: 0019 config field missing" && exit 1) && \
     grep -q "disable_http2" .obi-src/pkg/internal/ebpf/generictracer/generictracer.go || (echo "FATAL: 0019 generic loader wiring missing" && exit 1) && \
     grep -q "disable_http2" .obi-src/pkg/internal/ebpf/tpinjector/tpinjector.go || (echo "FATAL: 0019 injector loader wiring missing" && exit 1) && \
