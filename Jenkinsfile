@@ -91,9 +91,15 @@ spec:
     // OBI PR #2975) + patch 0019 (OTEL_EBPF_BPF_DISABLE_HTTP2 protocol gate:
     // stops HTTP/2 frame parsing and HPACK injection in eBPF, defaults off)
     // + patch 0020 (moves that gate above bpf_msg_pull_data; 0019 alone still
-    // linearised every h2 message and did not stop the RST_STREAM regression).
-    // NOTE: tag intentionally reused across the 0019-only and 0019+0020 builds.
-    imagetags  = "beya-3.28-3-patch"
+    // linearised every h2 message and did not stop the RST_STREAM regression)
+    // + patch 0021 (OTEL_EBPF_BPF_SOCKMAP_EVICT_SIZE_KB: evicts heavy-transfer
+    // sockets from sock_dir so 0018's verdict cannot truncate them; off by
+    // default). Root cause of the RST_STREAMs was 0018 itself — the runtime
+    // kill switch OTEL_EBPF_BPF_DUMMY_SK_VERDICT=false is the deployed fix.
+    // New tag per build from here on: beya-3.28-4-patch is already deployed
+    // (Revision b550978fd, 0019+0020, no 0021) and imagePullPolicy is
+    // IfNotPresent, so reusing a tag would leave cached nodes on the old build.
+    imagetags  = "beya-3.28-5-patch"
     buildarg_DEPLOYMENT_ID = "beyla-custom-$GIT_COMMIT"
     buildarg_BUILDARCH     = "amd64"
   }

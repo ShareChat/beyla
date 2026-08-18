@@ -1,0 +1,91 @@
+diff --git a/bpf/common/tracing.h b/bpf/common/tracing.h
+index 19355ea0..c2881eca 100644
+--- a/bpf/common/tracing.h
++++ b/bpf/common/tracing.h
+@@ -27,6 +27,26 @@ volatile const u32 disable_black_box_cp;
+ // HTTP while leaving its h2 payloads unread and unmodified.
+ volatile const u32 disable_http2;
+ 
++// 0021: heavy-transfer sockmap eviction. 0 = disabled. When a socket is first
++// seen writing a message larger than this many KiB, it is removed from sock_dir
++// (and tracked_sock_cookies) and never returns: sockops only enrolls at
++// ACTIVE_ESTABLISHED, so eviction is one-way.
++//
++// Rationale: the dummy SK_SKB verdict (0018) trades the epoll-wakeup stall on
++// 929e30f93125 kernels for truncation of LARGE transfers — upstream's own VM
++// matrix (OBI #2975) fails on exactly the bug-carrying kernels, and only on the
++// large-transfer tests. Measured here: 2.7-4.3 MB gRPC inference requests
++// truncate; 174 KB nginx-class responses do not. Protocol is the wrong axis
++// (BetterStackHQ/collector#142 reproduced the same truncation on plain HTTP/1),
++// and a per-socket verdict is impossible because the verdict binds to the map,
++// not the socket. Evicting the heavy sockets leaves them on the untouched
++// kernel receive path while small-payload epoll readers keep the verdict.
++//
++// Cost: an evicted socket loses context propagation (no sk_msg, no injection)
++// for its remaining life. Choose a threshold above legitimate header/body sizes
++// but below the transfers that truncate.
++volatile const u32 sockmap_evict_size_kb;
++
+ // beya-1-patch / 0002: strict per-request parent resolution for the Go tracer.
+ // Trace context (own goroutine entry OR ancestor entry) may only be adopted
+ // while that goroutine currently has a LIVE in-flight server invocation
+diff --git a/bpf/tpinjector/tpinjector.c b/bpf/tpinjector/tpinjector.c
+index d7dd61a7..c4c5d43f 100644
+--- a/bpf/tpinjector/tpinjector.c
++++ b/bpf/tpinjector/tpinjector.c
+@@ -934,6 +934,22 @@ int obi_packet_extender(struct sk_msg_md *msg) {
+         return SK_PASS;
+     }
+ 
++    // 0021: evict heavy-transfer sockets from the sockhash before any buffer
++    // work. msg->size is the sk_msg length and needs no pull. Removing the
++    // cookie from sock_dir detaches this socket from the sk_msg path AND from
++    // the 0018 verdict, putting it back on the stock kernel receive path;
++    // tracked_sock_cookies is cleared in step so the FIONREAD fixup
++    // (fionread_fixup.c, which gates on that map) stops compensating a socket
++    // we no longer track. One-way by construction: sockops only enrolls at
++    // ACTIVE_ESTABLISHED, so the socket cannot re-enter for its lifetime.
++    if (sockmap_evict_size_kb && msg->size > ((u64)sockmap_evict_size_kb << 10)) {
++        const u64 cookie = bpf_get_socket_cookie(msg);
++        bpf_dbg_printk("0021: evicting heavy socket cookie=%llu size=%u", cookie, msg->size);
++        bpf_map_delete_elem(&sock_dir, &cookie);
++        bpf_map_delete_elem(&tracked_sock_cookies, &cookie);
++        return SK_PASS;
++    }
++
+     tailcall_ctx *t_ctx = tailcall_ctx_mem();
+ 
+     if (!t_ctx) {
+diff --git a/pkg/config/ebpf_tracer.go b/pkg/config/ebpf_tracer.go
+index b4d8195e..be05eb15 100644
+--- a/pkg/config/ebpf_tracer.go
++++ b/pkg/config/ebpf_tracer.go
+@@ -115,6 +115,16 @@ type EBPFTracer struct {
+ 	// every process the agent instruments on the node.
+ 	DisableHTTP2 bool `yaml:"disable_http2" env:"OTEL_EBPF_BPF_DISABLE_HTTP2" validate:"boolean"`
+ 
++	// Heavy-transfer sockmap eviction, in KiB. 0 disables. A socket first seen
++	// writing a message larger than this is removed from the context-propagation
++	// sockhash for the rest of its life, putting it back on the stock kernel
++	// receive path. Use on 929e30f93125-regression kernels where the dummy
++	// SK_SKB verdict truncates large transfers: it keeps the verdict protecting
++	// small-payload epoll readers while exempting the heavy connections that the
++	// verdict corrupts. Evicted sockets lose context propagation. Protocol is not
++	// the axis — HTTP/1 and gRPC truncate alike; transfer size is.
++	SockmapEvictSizeKB uint32 `yaml:"sockmap_evict_size_kb" env:"OTEL_EBPF_BPF_SOCKMAP_EVICT_SIZE_KB"`
++
+ 	// Client-side adoption reuse-breaker: 0 disables. When more than this many
+ 	// client spans have adopted the same parent span context, the Go tracer
+ 	// mints a fresh trace instead of adopting (bounds live-anchor welds where
+diff --git a/pkg/internal/ebpf/tpinjector/tpinjector.go b/pkg/internal/ebpf/tpinjector/tpinjector.go
+index 609e8494..c43e5809 100644
+--- a/pkg/internal/ebpf/tpinjector/tpinjector.go
++++ b/pkg/internal/ebpf/tpinjector/tpinjector.go
+@@ -134,6 +134,7 @@ func (p *Tracer) constants() map[string]any {
+ 		"g_bpf_debug":            p.cfg.EBPF.BpfDebug,
+ 		"disable_h2_tp_adopt":    disableH2TpAdopt,
+ 		"disable_http2":          disableHTTP2,
++		"sockmap_evict_size_kb":  p.cfg.EBPF.SockmapEvictSizeKB,
+ 		"client_reuse_threshold": p.cfg.EBPF.ClientReuseThreshold,
+ 	}
+ }
